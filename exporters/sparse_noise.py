@@ -52,7 +52,7 @@ def export_passive_rfm_times(exporter: SparseNoiseExporter, output_path: Path) -
     converter = exporter.session_converter
     frame_times = np.ravel(
         np.loadtxt(
-            converter.raw_path / "times_grid.csv",
+            converter.raw_file("vidtimes.csv"),
             delimiter=",",
             ndmin=1,
         )
@@ -64,7 +64,7 @@ def export_passive_rfm_times(exporter: SparseNoiseExporter, output_path: Path) -
 def export_rf_map_stim_raw(exporter: SparseNoiseExporter, output_path: Path) -> Path:
     """Write `_iblrig_RFMapStim.raw.bin`, preserving the source bytes."""
     converter = exporter.session_converter
-    shutil.copyfile(converter.raw_path / "SparseNoise_Log.bin", output_path)
+    shutil.copyfile(converter.raw_file("sparsenoise.bin"), output_path)
     return output_path
 
 
@@ -79,7 +79,7 @@ def load_sparse_noise_movie(exporter: SparseNoiseExporter) -> tuple[np.ndarray, 
     converter = exporter.session_converter
     frame_times = np.ravel(
         np.loadtxt(
-            converter.raw_path / "times_grid.csv",
+            converter.raw_file("vidtimes.csv"),
             delimiter=",",
             ndmin=1,
         )
@@ -93,7 +93,7 @@ def load_sparse_noise_movie(exporter: SparseNoiseExporter) -> tuple[np.ndarray, 
 
     # The grid size is fixed by the exporter setting; no shape is inferred.
     n_rows, n_columns = exporter.sparse_noise_shape
-    raw = np.fromfile(converter.raw_path / "SparseNoise_Log.bin", dtype=np.int8)
+    raw = np.fromfile(converter.raw_file("sparsenoise.bin"), dtype=np.int8)
     expected_size = n_frames * n_rows * n_columns
     if raw.size != expected_size:
         raise ValueError(
@@ -202,13 +202,13 @@ class SparseNoiseExporter(Exporter):
         # A complete sparse-noise acquisition is required before this exporter
         # exposes its collections.
         required_raw_files = (
-            "SparseNoise_Log.bin",
-            "times_grid.csv",
-            "timestamped_digital.csv",
+            "sparsenoise.bin",
+            "vidtimes.csv",
+            "microscopetimes.csv",
         )
         if not all(
-            (self.session_converter.raw_path / filename).is_file()
-            for filename in required_raw_files
+            self.session_converter.raw_file(suffix).is_file()
+            for suffix in required_raw_files
         ):
             return []
 

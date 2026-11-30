@@ -30,7 +30,7 @@ WHEEL_VELOCITY_DOC = "Description: Docstring placeholder for _ibl_wheel.velocity
 def _wheel_events(exporter: WheelExporter) -> tuple[np.ndarray, np.ndarray]:
     """Select encoder count changes after session start and unwrap the 16 bit counter."""
     converter = exporter.session_converter
-    samples = np.loadtxt(converter.raw_path / "encoder_log.csv", delimiter=",", ndmin=2)
+    samples = np.loadtxt(converter.raw_file("encoder.csv"), delimiter=",", ndmin=2)
     samples = samples[samples[:, 0] >= converter.session_time_zero]
     timestamps = samples[:, 0].astype(np.float64, copy=False)
     counts = samples[:, 1]
@@ -103,6 +103,6 @@ class WheelExporter(Exporter):
 
     def get_collections(self) -> list[Collection]:
         """Expose wheel data when the raw session contains encoder samples."""
-        if not (self.session_converter.raw_path / "encoder_log.csv").is_file():
+        if not self.session_converter.raw_file("encoder.csv").is_file():
             return []
         return [Collection("alf", datasets=list(self.datasets.values()))]

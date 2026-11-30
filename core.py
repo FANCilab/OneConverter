@@ -16,6 +16,15 @@ from one.alf.path import PureALFPath
 # session folder and is not a .pqt table.
 DATASET_TYPES_FILENAME = "dataset_types.json"
 
+# Raw files are named "<subject>_<YYYYMMDD>_<session>_<suffix>".  Older raw
+# sessions use the unprefixed legacy name listed here for each suffix instead.
+LEGACY_RAW_FILENAMES = {
+    "microscopetimes.csv": "timestamped_digital.csv",
+    "encoder.csv": "encoder_log.csv",
+    "sparsenoise.bin": "SparseNoise_Log.bin",
+    "vidtimes.csv": "times_grid.csv",
+}
+
 
 @dataclass
 class IBLDataset:
@@ -127,12 +136,23 @@ class OneSessionConverter:
         self.relative_path = Path(subject) / date / f"{session_number:03d}"
         source_relative_path = Path(modality) / subject / date.replace("-", "") / str(session_number)
         self.raw_path = self.raw_data_root / source_relative_path
-        self.session_time_zero = float((self.raw_path / "timestamped_digital.csv").open().readline().split(",", 1)[0])
+        self.session_time_zero = float(self.raw_file("microscopetimes.csv").open().readline().split(",", 1)[0])
 
         # This is the session output root, containing alf/ and raw_passive_data/.
         self.session_path = self.one_root / self.relative_path
 
         self.exporters = self.get_exporters()
+
+    def raw_file(self, suffix: str) -> Path:
+        """Return the raw file named "<subject>_<YYYYMMDD>_<session>_<suffix>".
+
+        Older raw sessions do not have the prefixed file; for them the
+        legacy name of ``suffix`` in ``LEGACY_RAW_FILENAMES`` is returned.
+        """
+        path = self.raw_path / f"{self.subject}_{self.date.replace('-', '')}_{self.session_number}_{suffix}"
+        if path.is_file():
+            return path
+        return self.raw_path / LEGACY_RAW_FILENAMES[suffix]
 
     def get_exporters(self) -> Exporters:
         """Return the stable exporter instances available for this session."""

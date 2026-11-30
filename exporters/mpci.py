@@ -511,7 +511,7 @@ class MpciExporter(Exporter):
         the midpoint of that share when the ``mid_frame_times`` setting is on.
         """
         fovs = self.fovs
-        timing_path = self.session_converter.raw_path / "timestamped_digital.csv"
+        timing_path = self.session_converter.raw_file("microscopetimes.csv")
         with timing_path.open(newline="") as stream:
             rows = list(csv.reader(stream))
 

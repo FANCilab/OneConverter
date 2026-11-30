@@ -12,7 +12,7 @@ python -m pip install -e ../ONE
 python -m pip install -e .
 ```
 
-The example below uses the NM023 session. Replace the subject, date, session number, and three root paths for your data. The raw session is expected at `raw_data_root / modality / subject / YYYYMMDD / session_number` and needs `timestamped_digital.csv`. Processed Suite2p data are found under `processed_data_root / modality / subject` when available.
+The example below uses the NM023 session. Replace the subject, date, session number, and three root paths for your data. The raw session is expected at `raw_data_root / modality / subject / YYYYMMDD / session_number` and needs `<subject>_<YYYYMMDD>_<session>_microscopetimes.csv` (older sessions: `timestamped_digital.csv`). Raw files are looked up by their prefixed name first and by the legacy name in `LEGACY_RAW_FILENAMES` otherwise. Processed Suite2p data are found under `processed_data_root / modality / subject` when available.
 
 ```python
 from OneConverter import OneSessionConverter, explain_dataset
@@ -131,7 +131,7 @@ classDiagram
     Collection --> IBLDataset : datasets
 ```
 
-1. `OneSessionConverter` in [`core.py`](core.py) builds the source and output paths for one session and reads the session time zero from `timestamped_digital.csv`. It writes under `one_root / subject / YYYY-MM-DD / NNN`.
+1. `OneSessionConverter` in [`core.py`](core.py) builds the source and output paths for one session and reads the session time zero from the `microscopetimes.csv` raw file (`timestamped_digital.csv` in older sessions). `raw_file(suffix)` returns a raw file by its new-convention suffix, falling back to its legacy name. It writes under `one_root / subject / YYYY-MM-DD / NNN`.
 2. [`exporters/__init__.py`](exporters/__init__.py) discovers concrete `Exporter` subclasses in the `exporters/` Python files. The converter creates each exporter and retains those whose `get_collections()` finds matching source data. `session.exporters` is an `Exporters` list; it also supports access by class name, for example `session.exporters.WheelExporter` when wheel data are present.
 3. Concrete exporter classes declare `settings` defaults and a class-level `datasets` map of `IBLDataset` definitions. The base `Exporter` copies the setting values onto each instance and stores its `session_converter` reference. `get_collections()` builds and returns `Collection` objects; the base exporter does not store them. A collection references selected dataset definitions and can have child collections, giving paths such as `alf/FOV_00`. An `IBLDataset` holds the filename parts, documentation, and a module-level export function.
 4. `session.export()` first checks the session output directory: if it already contains any file, it prints a message and returns an empty list without writing anything. `session.export(force_export=True)` skips this check. Otherwise it asks the retained exporters for their collections again, records those collections on the converter, walks their dataset definitions, creates output directories, and calls each dataset's export function. It returns the paths written. Exporter settings can be changed on the retained instance before this call.
@@ -142,7 +142,7 @@ The current exporters are [`MpciExporter`](exporters/mpci.py) for Suite2p imagin
 
 Create **one new `.py` file** in `exporters/`, for example `camera.py`. The module must contain:
 
-1. **Module-level export functions.** Define one function per dataset with the signature `export_something(exporter, output_path: Path) -> Path`. Read from `exporter.session_converter.raw_path` or the relevant processed root, write the ALF file to `output_path`, and return that path. Convert timestamps to seconds relative to `session_time_zero` where the dataset requires it.
+1. **Module-level export functions.** Define one function per dataset with the signature `export_something(exporter, output_path: Path) -> Path`. Read raw files with `exporter.session_converter.raw_file(suffix)` (add the suffix's legacy name to `LEGACY_RAW_FILENAMES` in `core.py`) or from the relevant processed root, write the ALF file to `output_path`, and return that path. Convert timestamps to seconds relative to `session_time_zero` where the dataset requires it.
 2. **Dataset definitions.** Put an `IBLDataset` entry for each output in the exporter's class-level `datasets` dictionary. Supply `ibl_object`, `attribute`, `extension`, `namespace` (use `None` when absent), `export_fn`, and `docstring` explicitly. The object, attribute, namespace, format, type, and shape must follow the IBL references in `IBL documentation/`. Write the docstring in the existing description / Dataset / Units / Type / Dimensions / Format style, using the public DOCX wording when available. If that document has no description, use `"Docstring placeholder for XXXX dataset"`.
 3. **One `Exporter` subclass.** Give it an optional class-level `settings` dictionary for user-adjustable values, its `datasets` dictionary, and `get_collections() -> list[Collection]`. Return `[]` when the required source files are absent. Otherwise return `Collection` objects containing the supported datasets in their ALF directories. The shared base class handles initialization; no registration edit is needed.
 
