@@ -29,3 +29,11 @@ class Exporter(ABC):
     @abstractmethod
     def get_collections(self) -> list[Collection]:
         """Return the collections declared by the concrete exporter."""
+
+    def conversion_metadata(self) -> dict[str, object]:
+        """Return what the conversion record keeps about this exporter: its settings.
+
+        ``OneSessionConverter.export`` saves it in ``_fanci_conversion.meta.json``.
+        Exporters add entries by extending the returned dictionary.
+        """
+        return {"settings": {name: getattr(self, name) for name in self.settings}}

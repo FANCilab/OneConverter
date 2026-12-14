@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import date as Date
+import shutil
+import subprocess
+from datetime import date as Date, datetime
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Callable, Iterator
@@ -186,6 +189,21 @@ class OneSessionConverter:
         written and an empty list is returned.  Pass ``force_export=True`` to
         export again and overwrite the existing datasets.
 
+        The export is all or nothing: every dataset is first written to a
+        staging folder, ``one_root/.converting/<subject>_<date>_<number>``,
+        which ONE does not index.  Only when all of them are written do they
+        move to the session output directory: a new session is renamed into
+        place in one step; with ``force_export`` each new file replaces its old
+        version, and files that are not exported (such as analysis results)
+        are kept.  If an export function raises, nothing is moved and the
+        session output directory is left as it was.  The staging folder is
+        deleted at the end, and at the start of the next export of the session
+        if a killed process left it behind.
+
+        With the datasets, the export writes ``alf/_fanci_conversion.meta.json``,
+        the record of the conversion (``conversion_metadata``): exporter
+        settings, source folders, the files written and the converter version.
+
         Every call ends by rebuilding the ONE cache tables (``sessions.pqt``
         and ``datasets.pqt``) in ``one_root`` with
         ``one.alf.cache.make_parquet_db``, so ``ONE(cache_dir=one_root)``
@@ -199,10 +217,12 @@ class OneSessionConverter:
         exported_paths: list[Path] = []
 
         # A session counts as already exported when any file exists below its
-        # output root; individual datasets are not checked.
-        if not force_export and self.session_path.is_dir() and any(
+        # output root; individual datasets are not checked.  Exports are all or
+        # nothing (below), so such a session was exported completely.
+        already_exported = self.session_path.is_dir() and any(
             path.is_file() for path in self.session_path.rglob("*")
-        ):
+        )
+        if already_exported and not force_export:
             print(
                 f"{self.session_path} is already exported; "
                 "use export(force_export=True) to export again."
@@ -217,12 +237,60 @@ class OneSessionConverter:
                 for collection in collections
             ]
 
-            for exporter, collections in exporter_collections:
-                for collection in collections:
-                    for relative_output_path, dataset in collection.walk():
+            # The staging folder has no subject/date/number structure, so ONE
+            # never indexes it, and it is on the same drive as the session
+            # output directory, so moving files from it is a rename.
+            staging_path = (
+                self.one_root / ".converting"
+                / f"{self.subject}_{self.date}_{self.session_number:03d}"
+            )
+            # Left behind by an export whose process was killed.
+            shutil.rmtree(staging_path, ignore_errors=True)
+            try:
+                relative_output_paths = []
+                self.exported_datasets = {}
+                for exporter, collections in exporter_collections:
+                    written = self.exported_datasets[type(exporter).__name__] = []
+                    for collection in collections:
+                        for relative_output_path, dataset in collection.walk():
+                            output_path = staging_path / relative_output_path
+                            output_path.parent.mkdir(parents=True, exist_ok=True)
+                            dataset.export(exporter, output_path)
+                            relative_output_paths.append(relative_output_path)
+                            written.append(relative_output_path)
+
+                # The record of the conversion, written last so it lists every
+                # dataset; it is moved into place with them.
+                relative_output_path = Path("alf") / CONVERSION_METADATA.filename
+                output_path = staging_path / relative_output_path
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                CONVERSION_METADATA.export(self, output_path)
+                relative_output_paths.append(relative_output_path)
+
+                # Every dataset is written: move them to the session output
+                # directory.  A new session (or one holding only empty folders)
+                # is renamed into place in one step; an exported session keeps
+                # its other files and gets each new file in place of its old one.
+                if already_exported:
+                    for relative_output_path in relative_output_paths:
                         output_path = self.session_path / relative_output_path
                         output_path.parent.mkdir(parents=True, exist_ok=True)
-                        exported_paths.append(dataset.export(exporter, output_path))
+                        os.replace(staging_path / relative_output_path, output_path)
+                else:
+                    shutil.rmtree(self.session_path, ignore_errors=True)
+                    self.session_path.parent.mkdir(parents=True, exist_ok=True)
+                    staging_path.rename(self.session_path)
+                exported_paths = [
+                    self.session_path / relative_output_path
+                    for relative_output_path in relative_output_paths
+                ]
+            finally:
+                shutil.rmtree(staging_path, ignore_errors=True)
+                # Remove .converting once no export is staged in it.
+                try:
+                    staging_path.parent.rmdir()
+                except OSError:
+                    pass
 
         # Re-index the whole ONE root on every call, including when the
         # session was already exported, so the parquet cache is never stale.
@@ -235,12 +303,101 @@ class OneSessionConverter:
         # not only this session's, so docstring edits reach the JSON file on
         # the next export() call of any session.
         update_dataset_types(self.one_root, {
-            dataset.filename: dataset.docstring
-            for exporter_class in REGISTERED_EXPORTERS
-            for dataset in exporter_class.datasets.values()
+            **{
+                dataset.filename: dataset.docstring
+                for exporter_class in REGISTERED_EXPORTERS
+                for dataset in exporter_class.datasets.values()
+            },
+            CONVERSION_METADATA.filename: CONVERSION_METADATA.docstring,
         })
 
         return exported_paths
+
+    def conversion_metadata(self) -> dict:
+        """Return the record of this conversion saved in ``_fanci_conversion.meta.json``.
+
+        ``self.exported_datasets``, set by ``export``, maps each exporter's
+        class name to the paths, relative to the session output root, of the
+        datasets it wrote.
+        """
+        package_path = Path(__file__).resolve().parent
+        try:
+            package_version = version("OneConverter")
+        except PackageNotFoundError:
+            package_version = None
+
+        def git(*arguments: str) -> str | None:
+            try:
+                result = subprocess.run(
+                    ["git", "-C", str(package_path), *arguments],
+                    capture_output=True, text=True, timeout=10,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                return None
+            return result.stdout.strip() if result.returncode == 0 else None
+
+        commit = git("rev-parse", "HEAD")
+        status = git("status", "--porcelain") if commit else None
+        return {
+            "created": datetime.now().isoformat(timespec="seconds"),
+            "converter": {
+                "version": package_version,
+                "commit": commit,
+                "uncommittedChanges": None if status is None else bool(status),
+            },
+            "session": {
+                "modality": self.modality,
+                "subject": self.subject,
+                "date": self.date,
+                "number": self.session_number,
+                "rawPath": self.raw_path,
+                "processedDataRoot": self.processed_data_root,
+            },
+            "exporters": {
+                type(exporter).__name__: {
+                    **exporter.conversion_metadata(),
+                    "datasets": self.exported_datasets[type(exporter).__name__],
+                }
+                for exporter in self.exporters
+            },
+        }
+
+
+def _json_value(value: object) -> object:
+    """JSON form of the values json cannot write: paths as forward-slash text."""
+    if isinstance(value, Path):
+        return value.as_posix()
+    raise TypeError(f"{type(value).__name__} is not JSON serializable")
+
+
+def export_conversion_metadata(converter: OneSessionConverter, output_path: Path) -> Path:
+    """Write the record of the conversion (``OneSessionConverter.conversion_metadata``) as JSON."""
+    output_path.write_text(
+        json.dumps(converter.conversion_metadata(), indent=1, default=_json_value), encoding="utf-8"
+    )
+    return output_path
+
+
+CONVERSION_METADATA_DOC = """Dataset: _fanci_conversion.meta.json
+Units: N/A
+Type: dict
+Dimensions: N/A
+Format: json
+Description: How the session was converted, written by OneConverter with the datasets of the conversion.
+Keys: created (date and time of the conversion); converter (OneConverter version, git commit, and whether its checkout
+had uncommitted changes); session (modality, subject, date, number, raw session folder and processed data root read);
+exporters (for each exporter used: settings, the values its export used; datasets, the files it wrote, relative to the
+session folder; MpciExporter also: runPath, the Suite2p run read; sessionFrames, first and last + 1 frame of this
+session in that run; fovs, the Suite2p plane folder of each FOV)."""
+
+CONVERSION_METADATA = IBLDataset(
+    ibl_object="conversion",
+    attribute="meta",
+    extension="json",
+    namespace="fanci",
+    export_fn=export_conversion_metadata,  # called by OneSessionConverter.export, with the converter
+    docstring=CONVERSION_METADATA_DOC,
+)
 
 
 def update_dataset_types(one_root: str | Path, descriptions: dict[str, str | None]) -> Path:

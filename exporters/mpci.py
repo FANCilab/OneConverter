@@ -565,6 +565,15 @@ class MpciExporter(Exporter):
 
         return di3_times.size
 
+    def conversion_metadata(self) -> dict[str, object]:
+        """Settings, plus the Suite2p run read, this session's frames in it and the plane folder of each FOV."""
+        return {
+            **super().conversion_metadata(),
+            "runPath": self.run_path,
+            "sessionFrames": [self.frame_start, self.frame_stop],
+            "fovs": {f"FOV_{index:02d}": fov["path"] for index, fov in sorted(self.fovs.items())},
+        }
+
     def get_collections(self) -> list[Collection]:
         if not self._handle_batching():
             return []
