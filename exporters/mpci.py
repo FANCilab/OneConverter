@@ -18,7 +18,17 @@ Units: seconds relative to session start
 Type: float64
 Dimensions: [nframes]
 Format: npy
-Description: The time of each frame. Note that there may be further offsets available for each scanline or pixel/voxel in the mpciStack.timeshift.npy dataset."""
+Description: The time of each frame. Note that there may be further offsets available for each scanline or pixel/voxel in the mpciStack.timeshift.npy dataset.
+In multi-plane (z-stack) sessions a frame is one volume, timed at its first plane; add mpciStack.timeshift for the
+time of each plane and line."""
+
+MPCI_TIMESHIFT_DOC = """Dataset: mpciStack.timeshift.npy
+Units: seconds relative to mpci.times
+Type: float64
+Dimensions: [H, W, nPlanes]
+Format: npy
+Description: Offset time for scanning of each voxel in the stack. Only written for multi-plane (z-stack) sessions.
+The time of an ROI in each frame is mpci.times + timeshift[y, x, z], with its y, x, z from mpciROIs.stackPos."""
 
 MPCI_BAD_FRAMES_DOC = """Dataset: mpci.badFrames.npy
 Units: N/A
@@ -76,7 +86,9 @@ Units: pixels
 Type: int64
 Dimensions: [nROIs, 3]
 Format: npy
-Description: Y, X, and Z (plane) pixel coordinates of each ROI's centroid."""
+Description: Y, X, and Z (plane) pixel coordinates of each ROI's centroid.
+Y and X are pixels of the image of the ROI's FOV. Z is the index of its z-plane, from 0: always 0 in FOVs with a single
+plane."""
 
 MPCI_MEAN_IMAGE_DOC = "Description: Docstring placeholder for mpciMeanImage.images dataset"
 
@@ -89,34 +101,44 @@ def _fov_index(output_path: Path) -> int:
 def _export_frame_trace(exporter: MpciExporter, output_path: Path, source_name: str) -> Path:
     """Export a Suite2p ROI-by-frame trace as documented frame-by-ROI float32."""
     fov = exporter.fovs[_fov_index(output_path)]
-    trace = np.load(fov["path"] / source_name, mmap_mode="r")
-    np.save(output_path, trace[:, exporter.frame_start:exporter.frame_stop].T.astype(np.float32))
+    # Suite2p traces are ROI-by-frame, one file per z-plane.  The ROIs of all
+    # planes are joined in plane order, the ROI order of every FOV dataset.
+    traces = [
+        np.load(plane["path"] / source_name, mmap_mode="r")[:, exporter.frame_start:exporter.frame_stop]
+        for plane in fov["planes"]
+    ]
+    np.save(output_path, np.concatenate(traces).T.astype(np.float32))
     return output_path
 
 
 def _load_fov_iscell(exporter: MpciExporter, output_path: Path) -> np.ndarray:
-    """Select combined curation rows belonging to this Suite2p plane."""
+    """Return the curation rows of this FOV's ROIs, joined in z-plane order."""
     fov = exporter.fovs[_fov_index(output_path)]
-    iscell = np.load(fov["iscell_path"])
-    if fov["iscell_path"].parent.name == "combined":
-        combined_stat = np.load(fov["stat_path"], allow_pickle=True)
-        plane = fov["plane_index"]
-        iscell = iscell[
-            np.fromiter((entry["iplane"] == plane for entry in combined_stat), dtype=bool)
-        ]
+    all_iscell = np.load(fov["iscell_path"])
+    if fov["iscell_path"].parent.name != "combined":
+        return all_iscell
+
+    # combined/stat.npy names its key "iplane", but it holds the number of the
+    # Suite2p folder (planeN) of each ROI, also in mROI runs.
+    combined_stat = np.load(fov["stat_path"], allow_pickle=True)
+    combined_folders = np.array([entry["iplane"] for entry in combined_stat])
+    fov_iscell = []
+    for plane in fov["planes"]:
+        folder_index = plane["folder_index"]
+        iscell = all_iscell[combined_folders == folder_index]
 
         # The selected combined rows must cover exactly the ROIs traced in
         # this plane's F.npy (shape [nROIs, nFrames]).
-        n_plane_rois = np.load(fov["path"] / "F.npy", mmap_mode="r").shape[0]
+        n_plane_rois = np.load(plane["path"] / "F.npy", mmap_mode="r").shape[0]
         if iscell.shape[0] != n_plane_rois:
             raise ValueError(
-                f"combined/stat.npy has {iscell.shape[0]} rows for plane {plane}, but "
-                f"{fov['path'] / 'F.npy'} has {n_plane_rois} ROIs"
+                f"combined/stat.npy has {iscell.shape[0]} rows for plane {folder_index}, but "
+                f"{plane['path'] / 'F.npy'} has {n_plane_rois} ROIs"
             )
 
         # A plane-level iscell.npy holds the same classifier probabilities in
         # plane ROI order, so a mismatch means the combined rows are misordered.
-        plane_iscell_path = fov["path"] / "iscell.npy"
+        plane_iscell_path = plane["path"] / "iscell.npy"
         if plane_iscell_path.is_file():
             plane_iscell = np.load(plane_iscell_path)
             if plane_iscell.shape[0] != iscell.shape[0] or not np.allclose(
@@ -124,16 +146,28 @@ def _load_fov_iscell(exporter: MpciExporter, output_path: Path) -> np.ndarray:
             ):
                 raise ValueError(
                     f"Classifier probabilities in {plane_iscell_path} do not match the "
-                    f"combined/iscell.npy rows selected for plane {plane}; the combined "
+                    f"combined/iscell.npy rows selected for plane {folder_index}; the combined "
                     "row order does not match the plane ROI order"
                 )
-    return iscell
+        fov_iscell.append(iscell)
+    return np.concatenate(fov_iscell)
 
 
 def export_mpci_times(exporter: MpciExporter, output_path: Path) -> Path:
     """Write one session-relative frame timestamp per FOV frame."""
     fov_index = _fov_index(output_path)
     np.save(output_path, exporter.times_by_fov[fov_index])
+    return output_path
+
+
+def export_mpci_timeshift(exporter: MpciExporter, output_path: Path) -> Path:
+    """Write the scan delay of each voxel relative to the FOV's frame times."""
+    fov = exporter.fovs[_fov_index(output_path)]
+    line_shifts = exporter.line_shifts_by_fov[_fov_index(output_path)]
+    # Lines (Y) and planes (Z) add up.  The delay along a line is negligible,
+    # so every X of a line has the same value.
+    timeshift = line_shifts[:, np.newaxis, np.newaxis] + exporter.plane_delays
+    np.save(output_path, np.repeat(timeshift, fov["width"], axis=1))
     return output_path
 
 
@@ -145,10 +179,12 @@ def export_mpci_roi_activity_f(exporter: MpciExporter, output_path: Path) -> Pat
 def export_mpci_bad_frames(exporter: MpciExporter, output_path: Path) -> Path:
     """Combine Suite2p registration flags with timing-derived bad frames."""
     fov = exporter.fovs[_fov_index(output_path)]
-    ops = np.load(fov["path"] / "ops.npy", allow_pickle=True).item()
-    bad_frames = np.asarray(ops.get("badframes", np.zeros(exporter.total_frame_count)), dtype=bool)
-    bad_frames = bad_frames[exporter.frame_start:exporter.frame_stop]
-    bad_frames |= exporter.timing_bad_frames_by_fov[_fov_index(output_path)]
+    # A volume is bad if any of its planes is bad.
+    bad_frames = exporter.timing_bad_frames.copy()
+    for plane in fov["planes"]:
+        ops = np.load(plane["path"] / "ops.npy", allow_pickle=True).item()
+        plane_bad_frames = np.asarray(ops.get("badframes", np.zeros(int(ops["nframes"]))), dtype=bool)
+        bad_frames |= plane_bad_frames[exporter.frame_start:exporter.frame_stop]
     np.save(output_path, bad_frames)
     return output_path
 
@@ -178,18 +214,23 @@ def export_mpci_cell_classifier(exporter: MpciExporter, output_path: Path) -> Pa
 def export_mpci_roi_masks(exporter: MpciExporter, output_path: Path) -> Path:
     """Write sparse weighted ROI masks from Suite2p stat pixel coordinates."""
     fov = exporter.fovs[_fov_index(output_path)]
-    stat = np.load(fov["path"] / "stat.npy", allow_pickle=True)
-    ops = np.load(fov["path"] / "ops.npy", allow_pickle=True).item()
+    # Masks are 2D also in multi-plane FOVs, because Suite2p detects ROIs in
+    # each plane separately; mpciROIs.stackPos gives the plane of each ROI.
+    rois = [
+        roi
+        for plane in fov["planes"]
+        for roi in np.load(plane["path"] / "stat.npy", allow_pickle=True)
+    ]
     coordinates = []
     weights = []
-    for roi_index, roi in enumerate(stat):
+    for roi_index, roi in enumerate(rois):
         ypix = np.asarray(roi["ypix"], dtype=np.int64)
         xpix = np.asarray(roi["xpix"], dtype=np.int64)
         coordinates.append(np.vstack((np.full(ypix.size, roi_index), ypix, xpix)))
         weights.append(np.asarray(roi["lam"], dtype=np.float32))
     coords = np.concatenate(coordinates, axis=1) if coordinates else np.empty((3, 0), dtype=np.int64)
     data = np.concatenate(weights) if weights else np.empty(0, dtype=np.float32)
-    masks = sparse.COO(coords, data, shape=(len(stat), int(ops["Ly"]), int(ops["Lx"])))
+    masks = sparse.COO(coords, data, shape=(len(rois), fov["height"], fov["width"]))
     # sparse.save_npz appends .npz to path strings, so pass a stream to keep
     # the ALF extension supplied by the dataset definition.
     with output_path.open("wb") as stream:
@@ -200,21 +241,23 @@ def export_mpci_roi_masks(exporter: MpciExporter, output_path: Path) -> Path:
 def export_mpci_stack_pos(exporter: MpciExporter, output_path: Path) -> Path:
     """Write each ROI centroid as Y, X, and plane pixel coordinates."""
     fov = exporter.fovs[_fov_index(output_path)]
-    stat = np.load(fov["path"] / "stat.npy", allow_pickle=True)
-    positions = np.empty((len(stat), 3), dtype=np.int64)
-    for roi_index, roi in enumerate(stat):
-        y, x = np.asarray(roi["med"])[:2]
-        positions[roi_index] = (round(float(y)), round(float(x)), fov["plane_index"])
-    np.save(output_path, positions)
+    positions = []
+    for z, plane in enumerate(fov["planes"]):
+        for roi in np.load(plane["path"] / "stat.npy", allow_pickle=True):
+            y, x = np.asarray(roi["med"])[:2]
+            positions.append((round(float(y)), round(float(x)), z))
+    np.save(output_path, np.array(positions, dtype=np.int64).reshape(-1, 3))
     return output_path
 
 
 def export_mpci_mean_image(exporter: MpciExporter, output_path: Path) -> Path:
     """Write the calcium-channel mean image with plane and channel axes."""
     fov = exporter.fovs[_fov_index(output_path)]
-    ops = np.load(fov["path"] / "ops.npy", allow_pickle=True).item()
-    image = np.asarray(ops["meanImg"], dtype=np.float64)
-    np.save(output_path, image[:, :, np.newaxis, np.newaxis])
+    images = [
+        np.load(plane["path"] / "ops.npy", allow_pickle=True).item()["meanImg"]
+        for plane in fov["planes"]
+    ]
+    np.save(output_path, np.stack(images, axis=2).astype(np.float64)[:, :, :, np.newaxis])
     return output_path
 
 
@@ -238,6 +281,14 @@ class MpciExporter(Exporter):
             namespace=None,
             export_fn=export_mpci_times,
             docstring=MPCI_TIMES_DOC,
+        ),
+        "mpciStack.timeshift.npy": IBLDataset(
+            ibl_object="mpciStack",
+            attribute="timeshift",
+            extension="npy",
+            namespace=None,
+            export_fn=export_mpci_timeshift,
+            docstring=MPCI_TIMESHIFT_DOC,
         ),
         "mpci.badFrames.npy": IBLDataset(
             ibl_object="mpci",
@@ -314,7 +365,7 @@ class MpciExporter(Exporter):
     }
 
     def _handle_batching(self) -> bool:
-        """Select a Suite2p run and store this session's frame range within it."""
+        """Select a Suite2p run and store this session's position within it."""
         session_converter = self.session_converter
         current_session_key = (
             session_converter.modality.casefold(),
@@ -411,20 +462,18 @@ class MpciExporter(Exporter):
                 f"{session_keys}"
             )
 
-        # Every plane of a run holds the same frames, so the first plane's
-        # ops.npy gives the frame counts of the whole run.
-        plane_path = min(
-            path
-            for path in run_path.iterdir()
-            if path.is_dir() and re.fullmatch(r"plane\d+", path.name, re.IGNORECASE)
-        )
-        ops = np.load(plane_path / "ops.npy", allow_pickle=True).item()
+        self.run_path = run_path
+        self.data_paths = data_paths
+        self.session_index = session_keys.index(current_session_key)
+        return True
 
+    def _session_frame_range(self, plane_path: Path, ops: dict) -> tuple[int, int]:
+        """Return this session's first and last + 1 frame in one Suite2p folder."""
         # Suite2p stores the frames read from each tiff in frames_per_file,
         # aligned with file_list.  A session's frame count is the sum over the
         # tiffs inside its data_path folder.
         session_frame_counts = []
-        for data_path in data_paths:
+        for data_path in self.data_paths:
             frame_count = 0
             for file_path, file_frame_count in zip(ops["file_list"], ops["frames_per_file"]):
                 if Path(file_path).parent == Path(data_path):
@@ -435,21 +484,21 @@ class MpciExporter(Exporter):
         # offsets of later sessions.
         if sum(session_frame_counts) != int(ops["nframes"]):
             raise ValueError(
-                f"Suite2p frame counts {session_frame_counts} of {data_paths} add up to "
+                f"Suite2p frame counts {session_frame_counts} of {self.data_paths} add up to "
                 f"{sum(session_frame_counts)}, but {plane_path} has {int(ops['nframes'])} frames"
             )
 
-        current_session_index = session_keys.index(current_session_key)
-        self.run_path = run_path
-        self.frame_start = sum(session_frame_counts[:current_session_index])
-        self.frame_stop = (
-            self.frame_start + session_frame_counts[current_session_index]
-        )
-        self.total_frame_count = int(ops["nframes"])
-        return True
+        frame_start = sum(session_frame_counts[: self.session_index])
+        return frame_start, frame_start + session_frame_counts[self.session_index]
 
     def _handle_planes(self) -> dict[int, dict]:
-        """Return lightweight metadata for each FOV in the selected run."""
+        """Return lightweight metadata for each FOV in the selected run.
+
+        An FOV is one ROI of the microscope (Suite2p's ``iroi``) and holds all
+        its z-planes, in ``iplane`` order.  The frame range of this session,
+        which is the same in every plane, is stored in ``frame_start`` and
+        ``frame_stop``.
+        """
         planes = []
         for path in self.run_path.iterdir():
             match = re.fullmatch(r"plane(\d+)", path.name, re.IGNORECASE)
@@ -459,13 +508,12 @@ class MpciExporter(Exporter):
         if not planes:
             raise FileNotFoundError(f"No planeX folders found in {self.run_path}")
 
-        # FOVs are keyed by the Suite2p folder number (planeN -> FOV_NN), as in
-        # IBL's mesoscope pipeline.  ops["iroi"] is not used because it repeats
-        # across z-planes of the same ROI.  combined/stat["iplane"] uses the
-        # same folder number.
+        # Suite2p writes one planeN folder per ROI and z-plane.  Its ops.npy
+        # tells which: iroi (absent when the run has no mROIs) and iplane.
         fovs = {}
+        frame_ranges = {}
         required_plane_files = ("F.npy", "Fneu.npy", "spks.npy", "stat.npy", "ops.npy")
-        for plane_index, plane_path in planes:
+        for folder_index, plane_path in planes:
             missing = [
                 filename
                 for filename in required_plane_files
@@ -474,11 +522,41 @@ class MpciExporter(Exporter):
             if missing:
                 raise FileNotFoundError(f"Missing files in {plane_path}: {missing}")
             ops = np.load(plane_path / "ops.npy", allow_pickle=True).item()
-            fovs[plane_index] = {
-                "plane_index": plane_index,
-                "path": plane_path,
-                "height": int(ops["Ly"]),
-            }
+            frame_ranges[plane_path.name] = self._session_frame_range(plane_path, ops)
+            fov = fovs.setdefault(
+                int(ops.get("iroi", 0)),
+                {
+                    "height": int(ops["Ly"]),
+                    "width": int(ops["Lx"]),
+                    "n_planes": int(ops["nplanes"]),
+                    "planes": [],
+                },
+            )
+            fov["planes"].append(
+                {
+                    "folder_index": folder_index,
+                    "path": plane_path,
+                    "iplane": int(ops["iplane"]),
+                }
+            )
+
+        # The position of a plane in its FOV is its Z, so none may be missing.
+        for fov_index, fov in fovs.items():
+            fov["planes"].sort(key=lambda plane: plane["iplane"])
+            found_planes = [plane["iplane"] for plane in fov["planes"]]
+            if found_planes != list(range(fov["n_planes"])):
+                raise ValueError(
+                    f"FOV_{fov_index:02d} must have z-planes 0 to {fov['n_planes'] - 1}, but "
+                    f"{self.run_path} has {found_planes}"
+                )
+
+        # Planes with different frames mean an incomplete volume.
+        if len(set(frame_ranges.values())) != 1:
+            raise ValueError(
+                "The Suite2p planes have different frames for this session (first, last + 1): "
+                f"{frame_ranges}"
+            )
+        self.frame_start, self.frame_stop = next(iter(frame_ranges.values()))
 
         combined_path = self.run_path / "combined"
         if combined_path.is_dir():
@@ -490,13 +568,14 @@ class MpciExporter(Exporter):
             for fov in fovs.values():
                 fov["iscell_path"] = combined_path / "iscell.npy"
                 fov["stat_path"] = combined_path / "stat.npy"
-        elif len(fovs) == 1:
+        elif len(planes) == 1:
             fov = next(iter(fovs.values()))
-            iscell_path = fov["path"] / "iscell.npy"
+            plane_path = fov["planes"][0]["path"]
+            iscell_path = plane_path / "iscell.npy"
             if not iscell_path.is_file():
                 raise FileNotFoundError(f"Missing single-plane curation file: {iscell_path}")
             fov["iscell_path"] = iscell_path
-            fov["stat_path"] = fov["path"] / "stat.npy"
+            fov["stat_path"] = plane_path / "stat.npy"
         else:
             raise FileNotFoundError(
                 "Multi-plane runs require combined/iscell.npy and combined/stat.npy"
@@ -505,10 +584,13 @@ class MpciExporter(Exporter):
         return fovs
 
     def _prepare_fov_timing(self) -> int:
-        """Store corrected mROI times and timing-derived bad frames.
+        """Store the frame times, scan delays and timing-derived bad frames.
 
-        Each FOV is timed at the start of its share of the DI3 window, or at
-        the midpoint of that share when the ``mid_frame_times`` setting is on.
+        The microscope gives one DI3 tick per z-plane, so with N planes a frame
+        (volume) is N ticks.  Each FOV is timed in the first plane of the
+        volume, at the start of its share of the DI3 window, or at the midpoint
+        of that share when the ``mid_frame_times`` setting is on.  Returns the
+        number of frames.
         """
         fovs = self.fovs
         timing_path = self.session_converter.raw_file("microscopetimes.csv")
@@ -546,32 +628,53 @@ class MpciExporter(Exporter):
             cycle_widths = np.append(cycle_widths, np.median(cycle_widths[-100:]))
             timing_bad[-1] = True
 
-        # Line offsets accumulate in plane folder order, which is FOV key order.
-        heights = [fovs[index]["height"] for index in sorted(fovs)]
-        total_height = sum(heights)
+        # One row per volume, one column per z-plane.  Without z-planes this is
+        # a single column holding every tick.
+        n_planes = next(iter(fovs.values()))["n_planes"]
+        if di3_times.size % n_planes:
+            raise ValueError(
+                f"Incomplete volume: {timing_path} has {di3_times.size} DI3 frames, which is not "
+                f"a multiple of the {n_planes} z-planes"
+            )
+        volume_ticks = di3_times.reshape(-1, n_planes)
+        first_plane_widths = cycle_widths.reshape(-1, n_planes)[:, 0]
+        self.timing_bad_frames = timing_bad.reshape(-1, n_planes).any(axis=1)
+
+        # Delay of each z-plane after the first plane of its volume.
+        self.plane_delays = np.median(volume_ticks - volume_ticks[:, :1], axis=0)
+
+        # The FOVs (ROIs) are strips of lines scanned one after the other
+        # within each plane, in FOV order.
+        total_height = sum(fov["height"] for fov in fovs.values())
+        line_duration = np.median(cycle_widths) / total_height
         height_before = 0
         self.times_by_fov = {}
-        self.timing_bad_frames_by_fov = {}
-        for fov_index, height in zip(sorted(fovs), heights):
+        self.line_shifts_by_fov = {}
+        for fov_index in sorted(fovs):
+            height = fovs[fov_index]["height"]
             # The FOV's first line, or its middle line with mid_frame_times;
-            # for a single plane the latter is the DI3 onset/offset halfpoint.
-            line_position = height_before + height / 2 if self.mid_frame_times else height_before
-            corrected = di3_times + cycle_widths * line_position / total_height
+            # for a single FOV the latter is the DI3 onset/offset halfpoint.
+            timed_line = height / 2 if self.mid_frame_times else 0
+            corrected = volume_ticks[:, 0] + first_plane_widths * (height_before + timed_line) / total_height
             self.times_by_fov[fov_index] = (
                 corrected - self.session_converter.session_time_zero
             )
-            self.timing_bad_frames_by_fov[fov_index] = timing_bad.copy()
+            # Delay of each line of the FOV relative to the line timed above.
+            self.line_shifts_by_fov[fov_index] = (np.arange(height) - timed_line) * line_duration
             height_before += height
 
-        return di3_times.size
+        return volume_ticks.shape[0]
 
     def conversion_metadata(self) -> dict[str, object]:
-        """Settings, plus the Suite2p run read, this session's frames in it and the plane folder of each FOV."""
+        """Settings, plus the Suite2p run read, this session's frames in it and the plane folders of each FOV."""
         return {
             **super().conversion_metadata(),
             "runPath": self.run_path,
             "sessionFrames": [self.frame_start, self.frame_stop],
-            "fovs": {f"FOV_{index:02d}": fov["path"] for index, fov in sorted(self.fovs.items())},
+            "fovs": {
+                f"FOV_{index:02d}": [plane["path"] for plane in fov["planes"]]
+                for index, fov in sorted(self.fovs.items())
+            },
         }
 
     def get_collections(self) -> list[Collection]:
@@ -586,12 +689,14 @@ class MpciExporter(Exporter):
         expected_frame_count = self.frame_stop - self.frame_start
         if session_frame_count != expected_frame_count:
             raise ValueError(
-                f"Current session timing contains {session_frame_count} DI3 frames, but "
-                f"the selected Suite2p run has {expected_frame_count} frames for it"
+                f"Current session timing contains {session_frame_count} frames (volumes if there "
+                f"are z-planes), but the selected Suite2p run has {expected_frame_count} frames for it"
             )
 
         alf = Collection("alf")
-        for fov_index in sorted(self.fovs):
+        for fov_index, fov in sorted(self.fovs.items()):
+            # Scan delays are only written for FOVs with several z-planes.
+            stack_datasets = [self.datasets["mpciStack.timeshift.npy"]] if fov["n_planes"] > 1 else []
             alf.collections.append(
                 Collection(
                     "FOV",
@@ -607,6 +712,7 @@ class MpciExporter(Exporter):
                         self.datasets["mpciROIs.masks.sparse_npz"],
                         self.datasets["mpciROIs.stackPos.npy"],
                         self.datasets["mpciMeanImage.images.npy"],
+                        *stack_datasets,
                     ],
                 )
             )

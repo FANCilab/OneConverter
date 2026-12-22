@@ -388,7 +388,7 @@ Keys: created (date and time of the conversion); converter (OneConverter version
 had uncommitted changes); session (modality, subject, date, number, raw session folder and processed data root read);
 exporters (for each exporter used: settings, the values its export used; datasets, the files it wrote, relative to the
 session folder; MpciExporter also: runPath, the Suite2p run read; sessionFrames, first and last + 1 frame of this
-session in that run; fovs, the Suite2p plane folder of each FOV)."""
+session in that run; fovs, the Suite2p plane folders of each FOV, one per z-plane in Z order)."""
 
 CONVERSION_METADATA = IBLDataset(
     ibl_object="conversion",
